@@ -1,0 +1,167 @@
+# Makes a beta of Orbit: tests everything, builds Orbit Beta and Orbit from the same code, publishes the beta, and keeps Orbit
+# as a hidden draft here until it's released from Orbit Beta, Settings, Developer.
+# It runs here because this repository is public, so the minutes are free. The code is private and THIS LOG IS PUBLIC:
+# never print code, test details, keys or passwords, and never upload artifacts.
+# Starts when requests/beta changes on a work branch. Its first line is the commit of the code to build.
+name: Orbit Beta
+
+on:
+  push:
+    branches: ['claude/**']
+    paths: ['requests/beta']
+
+permissions: {}
+concurrency: orbit-beta
+
+env:
+  HOME_REPO: Shichibukai-21/Orbit
+  REPO: Shichibukai-21/orbit-releases
+
+jobs:
+  start:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      commit: ${{ steps.c.outputs.commit }}
+    steps:
+      - name: Which code
+        id: c
+        env:
+          GH_TOKEN: ${{ secrets.ORBIT_BUILD }}
+        run: |
+          [ -n "$GH_TOKEN" ] || { echo "::error::The secret ORBIT_BUILD is missing"; exit 1; }
+          C=$(gh api "repos/$REPO/contents/requests/beta?ref=$GITHUB_SHA" -H "accept: application/vnd.github.raw" | head -1 | tr -d '\r')
+          [[ "$C" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::requests/beta has to start with a full commit id"; exit 1; }
+          gh api "repos/$HOME_REPO/commits/$C" --silent 2>/dev/null || { echo "::error::ORBIT_BUILD can't read the code"; exit 1; }
+          echo "commit=$C" >> "$GITHUB_OUTPUT"
+
+  app-tests:
+    needs: start
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with: { repository: "${{ env.HOME_REPO }}", ref: "${{ needs.start.outputs.commit }}", token: "${{ secrets.ORBIT_BUILD }}", persist-credentials: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - name: Get ready
+        run: |
+          { npm ci && npm install --no-save playwright@1.63.0 && npx playwright install --with-deps chromium; } > "$RUNNER_TEMP/log" 2>&1 || { echo "::error::Couldn't install what the tests need"; exit 1; }
+      - name: Server and app tests
+        run: |
+          node --test server/*.test.mjs > "$RUNNER_TEMP/server" 2>&1 || { echo "::error::Server tests failed"; exit 1; }
+          node tests/run.js > "$RUNNER_TEMP/app" 2>&1 || { grep '^FAIL' "$RUNNER_TEMP/app" || true; echo "::error::App tests failed"; exit 1; }
+          tail -1 "$RUNNER_TEMP/app"
+
+  android-tests:
+    needs: start
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with: { repository: "${{ env.HOME_REPO }}", ref: "${{ needs.start.outputs.commit }}", token: "${{ secrets.ORBIT_BUILD }}", persist-credentials: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - name: Widget, keypad and notification tests
+        run: |
+          { npm ci && npx cap sync android; } > "$RUNNER_TEMP/log" 2>&1 || { echo "::error::Couldn't get ready"; exit 1; }
+          cd android && chmod +x gradlew
+          ./gradlew testBetaDebugUnitTest --no-daemon > "$RUNNER_TEMP/log" 2>&1 || { grep -E '(> Task .*|> .*) FAILED$' "$RUNNER_TEMP/log" || true; echo "::error::Android tests failed"; exit 1; }
+          echo "All passed"
+
+  beta:
+    needs: [start, app-tests, android-tests]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      COMMIT: ${{ needs.start.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { repository: "${{ env.HOME_REPO }}", ref: "${{ needs.start.outputs.commit }}", token: "${{ secrets.ORBIT_BUILD }}", persist-credentials: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+
+      - name: Version and beta number
+        env:
+          GH_TOKEN: ${{ secrets.ORBIT_BUILD }}
+        run: |
+          VER=$(grep -oP 'const VERSION = "\K[0-9.]+' www/core.js)
+          LIVE=$(gh api "repos/$REPO/releases/latest" --jq .tag_name | sed 's/^v//')
+          [ "$VER" != "$LIVE" ] && [ "$(printf '%s\n%s\n' "$VER" "$LIVE" | sort -V | tail -1)" = "$VER" ] || { echo "::error::Version $VER isn't newer than $LIVE, which is already out"; exit 1; }
+          grep -q "orbit-$VER\"" www/sw.js || { echo "::error::www/sw.js still has another version's cache name"; exit 1; }
+          awk '/^- /{n++; if (length($0) > 92) bad=1} END{exit !(n && n <= 3 && !bad)}' whatsnew.md || { echo "::error::whatsnew.md needs 1 to 3 short notes (90 letters each)"; exit 1; }
+          LAST=$(gh api "repos/$REPO/releases?per_page=100" --jq '.[].tag_name' | sed -n "s/^beta-v$VER\.\([0-9]*\)$/\1/p" | sort -n | tail -1)
+          N=$(( ${LAST:-0} + 1 ))
+          # 2000: above every version code the private repository ever built, or phones would refuse the update
+          { echo "VER=$VER"; echo "N=$N"; echo "CODE=$((2000 + GITHUB_RUN_NUMBER))"; } >> "$GITHUB_ENV"
+          mkdir -p android/app/src/beta/assets/public
+          sed "s/^const BETA = 0;/const BETA = $N;/" www/channel.js > android/app/src/beta/assets/public/channel.js
+          grep -q "BETA = $N;" android/app/src/beta/assets/public/channel.js
+          echo "Orbit Beta $VER.$N"
+
+      - name: Build both apps
+        run: |
+          { npm ci && npx cap sync android; } > "$RUNNER_TEMP/log" 2>&1 || { echo "::error::Couldn't get ready"; exit 1; }
+          cd android && chmod +x gradlew
+          # first without the key: a mistake in the code stops here, before the key is fetched
+          ./gradlew compileStableReleaseSources compileBetaReleaseSources --no-daemon -PorbitVersionCode=$CODE -PorbitVersionName=$VER -PorbitBeta=$N > "$RUNNER_TEMP/log" 2>&1 || { grep -E '> Task .* FAILED$' "$RUNNER_TEMP/log" || true; echo "::error::The code doesn't build"; exit 1; }
+
+      - name: Signing key
+        env:
+          GH_TOKEN: ${{ secrets.ORBIT_BUILD }}
+        run: |
+          umask 077; mkdir "$RUNNER_TEMP/key"
+          gh release download signing-key-backup -R "$HOME_REPO" -D "$RUNNER_TEMP/key" > /dev/null 2>&1 || { echo "::error::Couldn't fetch the signing key"; exit 1; }
+
+      - name: Sign both apps
+        run: |
+          KP=$(sed -n 's/^Password: //p' "$RUNNER_TEMP/key/orbit-signing-password.txt" | tr -d '\r'); [ -n "$KP" ] || { echo "::error::The key's password is missing"; exit 1; }
+          echo "::add-mask::$KP"; export ORBIT_KEY_PASSWORD="$KP" ORBIT_KEYSTORE="$RUNNER_TEMP/key/orbit-signing.jks"
+          keytool -list -keystore "$ORBIT_KEYSTORE" -storetype PKCS12 -storepass:env ORBIT_KEY_PASSWORD -alias orbit > /dev/null 2>&1 || { echo "::error::The signing key and its password don't match"; exit 1; }
+          cd android && ./gradlew assembleStableRelease assembleBetaRelease --no-daemon -PorbitVersionCode=$CODE -PorbitVersionName=$VER -PorbitBeta=$N > "$RUNNER_TEMP/log" 2>&1 || { grep -E '> Task .* FAILED$' "$RUNNER_TEMP/log" || true; echo "::error::The build failed"; exit 1; }
+
+      - name: Throw the key away
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/key"
+
+      - name: Check both apps
+        run: |
+          mkdir out; O=android/app/build/outputs/apk
+          cp $O/stable/release/app-stable-release.apk out/Orbit-$VER.apk; cp $O/beta/release/app-beta-release.apk out/OrbitBeta-$VER.$N.apk
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          check() {
+            "$BT/aapt2" dump badging "$1" > /tmp/badge; grep -qF "package: name='$2' versionCode='$CODE' versionName='$3'" /tmp/badge || { echo "::error::$1 isn't the app it should be"; exit 1; }
+            unzip -p "$1" assets/public/channel.js > /tmp/channel; grep -qF "const BETA = $4;" /tmp/channel || { echo "::error::$1 has the wrong channel"; exit 1; }
+            unzip -p "$1" assets/public/core.js > /tmp/core; cmp -s /tmp/core www/core.js || { echo "::error::$1 holds other screens than this code"; exit 1; }
+            "$BT/apksigner" verify --print-certs "$1" > /tmp/cert; grep -qi "SHA-1 digest: 74b483b9a05045d7dd06ff706690fe37836e3bc8" /tmp/cert || { echo "::error::$1 is signed with another key, so phones would refuse it"; exit 1; }
+            echo "$1 is right"
+          }
+          check out/Orbit-$VER.apk com.shichibukai.orbit $VER 0
+          check out/OrbitBeta-$VER.$N.apk com.shichibukai.orbit.beta $VER.$N $N
+
+      - name: Publish the beta, keep Orbit as a draft
+        env:
+          GH_TOKEN: ${{ secrets.ORBIT_BUILD }}
+        run: |
+          { cat whatsnew.md; printf '\n\n<!-- orbit: beta=%s commit=%s -->\n' "$N" "$COMMIT"; } > out/notes.md
+          gh api "repos/$REPO/releases?per_page=100" --jq '.[] | select(.draft and ((.body // "") | contains("<!-- orbit: beta="))) | .id' | while read -r id; do gh api -X DELETE "repos/$REPO/releases/$id" --silent; done
+          gh release create "v$VER" "out/Orbit-$VER.apk" -R "$REPO" --draft --title "Orbit ${VER%.0}" --notes-file out/notes.md > /dev/null
+          # a beta's notes are its own lines ("- ...") in requests/beta; without any, the version's
+          gh api "repos/$REPO/contents/requests/beta?ref=$GITHUB_SHA" -H "accept: application/vnd.github.raw" | grep '^- ' > out/beta.md || cp whatsnew.md out/beta.md
+          # GitHub lists releases by the date of the commit they point to. A fresh one (on no branch) puts this beta first, where phones look
+          HEAD=$(gh api "repos/$REPO/commits/HEAD" --jq .sha); TREE=$(gh api "repos/$REPO/commits/HEAD" --jq .commit.tree.sha)
+          SHA=$(gh api "repos/$REPO/git/commits" -f message="Orbit Beta $VER.$N" -f tree="$TREE" -f "parents[]=$HEAD" --jq .sha)
+          gh api "repos/$REPO/git/refs" -f ref="refs/tags/beta-v$VER.$N" -f sha="$SHA" --silent
+          gh release create "beta-v$VER.$N" "out/OrbitBeta-$VER.$N.apk" -R "$REPO" --prerelease --latest=false --title "Orbit Beta $VER.$N" --notes-file out/beta.md
+
+      - name: Phones can find it (asked like a phone does, without a key)
+        run: |
+          for i in 1 2 3 4 5 6; do
+            curl -s "https://api.github.com/repos/$REPO/releases?per_page=20" > /tmp/list
+            [ "$(jq -r '[.[] | select(.tag_name | startswith("beta-v"))][0].tag_name' /tmp/list)" = "beta-v$VER.$N" ] && exit 0; sleep 10
+          done
+          echo "::error::Phones can't see beta-v$VER.$N in the list"; exit 1

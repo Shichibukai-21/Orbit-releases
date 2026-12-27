@@ -164,4 +164,6 @@ jobs:
             curl -s "https://api.github.com/repos/$REPO/releases?per_page=20" > /tmp/list
             [ "$(jq -r '[.[] | select(.tag_name | startswith("beta-v"))][0].tag_name' /tmp/list)" = "beta-v$VER.$N" ] && exit 0; sleep 10
           done
+          # GitHub limits requests without a key per address, and build machines share theirs: then it sends an error instead of a list. The file itself has no such limit
+          if ! jq -e 'type == "array"' /tmp/list > /dev/null; then curl -sfIL -o /dev/null "https://github.com/$REPO/releases/download/beta-v$VER.$N/OrbitBeta-$VER.$N.apk" && { echo "The list was busy, the file is there for everyone"; exit 0; }; fi
           echo "::error::Phones can't see beta-v$VER.$N in the list"; exit 1
